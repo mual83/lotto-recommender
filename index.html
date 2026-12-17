@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>로또 번호 추천기</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#f6f5f1, #16181c); --card: light-dark(#fff, #20242a);
+    --ink: light-dark(#1d2126, #eceef0); --sub: light-dark(#5c636b, #a3abb4); --line: light-dark(#dcdad2, #363c44);
+    --accent: light-dark(#1f5f4a, #7fd1b0); --on-accent: light-dark(#fff, #10231c); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 system-ui, "Apple SD Gothic Neo", sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 28px; line-height: 1.3; margin: 0 0 4px; }
+  p { margin: 0; word-break: keep-all; }
+  .sub { color: var(--sub); font-size: 14px; }
+  fieldset { border: 0; padding: 0; margin: 28px 0 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  legend { font-weight: 600; margin-bottom: 8px; padding: 0; }
+  label { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 12px; cursor: pointer; }
+  label:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  label:has(:focus-visible), button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  input { accent-color: var(--accent); }
+  button { width: 100%; min-height: 52px; border: 0; border-radius: 8px; background: var(--accent); color: var(--on-accent);
+    font: inherit; font-size: 17px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { margin: 10px 0 24px; min-height: 1.6em; }
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .game { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  .nums { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; text-align: center; font-size: 12px; line-height: 1.4; color: var(--sub); }
+  .ball { width: 44px; height: 44px; margin: 0 auto 6px; border-radius: 50%; display: grid; place-items: center;
+    color: #1d2126; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .pop { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 14px; }
+  .note { margin-top: 28px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>로또 번호 추천기</h1>
+  <p class="sub">당첨 확률은 모든 조합이 같습니다. 대신 다른 사람이 덜 고를 만한 조합을 추천합니다.</p>
+
+  <form id="form">
+    <fieldset>
+      <legend>통계 기준</legend>
+      <label><input type="radio" name="mode" value="hot" checked> 자주 나온 번호</label>
+      <label><input type="radio" name="mode" value="overdue"> 오래 안 나온 번호</label>
+    </fieldset>
+    <button id="go" disabled>번호 추천</button>
+  </form>
+  <p id="status" class="sub" role="status">당첨 번호를 불러오는 중입니다.</p>
+
+  <ol id="games" aria-live="polite"></ol>
+  <p id="note" class="sub note" hidden>번호 아래에는 최근 50회 출현 횟수와 마지막으로 나온 뒤 지난 회차 수가 표시됩니다. 조합 인기도는 역대 5등 당첨자 수로 추정한 값이며, 낮을수록 당첨금을 나눌 사람이 적을 가능성이 있습니다.</p>
+</main>
+<script id="lotto">
+// 로또 6/45 추천 계산. test.js가 이 블록만 읽어 검사한다.
+const Lotto = (() => {
+  const RECENT = 50;          // 출현 횟수를 세는 최근 회차 수
+  const FIRST_1000WON = 88;   // 이 회차부터 한 게임 1,000원
+  const CANDIDATES = 1000;
+  const FIFTH_PROB = (20 * 9139) / 8145060; // C(6,3)*C(39,3)/C(45,6)
+
+  // 외부 데이터를 검증하고 필요한 값만 남긴다.
+  function parse(raw) {
+    if (!Array.isArray(raw) || raw.length < 100) throw new Error('당첨 번호 데이터 형식이 다릅니다');
+    return raw.map((r) => {
+      const d = {
+        no: r.draw_no,
+        date: String(r.date).slice(0, 10),
+        numbers: [...r.numbers].sort((a, b) => a - b),
+        sales: Number(r.total_sales_amount) || 0,
+        fifth: Number(r.divisions?.[4]?.winners) || 0,
+      };
+      const ok = Number.isInteger(d.no) && d.numbers.length === 6 && new Set(d.numbers).size === 6 &&
+        d.numbers.every((n) => Number.isInteger(n) && n >= 1 && n <= 45);
+      if (!ok) throw new Error(`당첨 번호 데이터가 잘못되었습니다 (${r.draw_no}회)`);
+      return d;
+    }).sort((a, b) => a.no - b.no);
+  }
+
+  // 번호별 { count: 최근 50회 출현 횟수, gap: 마지막 출현 뒤 지난 회차 수 }. 0번 칸은 비워 둔다.
+  function stats(draws) {
+    const recent = draws.slice(-RECENT);
+    return Array.from({ length: 46 }, (_, n) => {
+      const last = draws.findLastIndex((d) => d.numbers.includes(n));
+      return { count: recent.filter((d) => d.numbers.includes(n)).length, gap: draws.length - 1 - last };
+    });
+  }
+
+  // 통계 기준별 가중치. 추천 성향을 바꾸려면 여기만 고치면 된다.
+  const weight = {
+    hot: (s) => s.count + 1,
+    overdue: (s) => s.gap + 1,
+  };
+
+  // 연립방정식 풀이 (가우스-조던 소거법)
+  function solve(A, b) {
+    const n = b.length;
+    const M = A.map((row, i) => [...row, b[i]]);
+    for (let i = 0; i < n; i++) {
+      let p = i;
+      for (let r = i + 1; r < n; r++) if (Math.abs(M[r][i]) > Math.abs(M[p][i])) p = r;
+      [M[i], M[p]] = [M[p], M[i]];
+      for (let r = 0; r < n; r++) {
+        if (r === i) continue;
+        const f = M[r][i] / M[i][i];
+        for (let c = i; c <= n; c++) M[r][c] -= f * M[i][c];
+      }
+    }
+    return M.map((row, i) => row[n] / row[i]);
+  }
+
+  // 5등 당첨자 비율로 번호별 인기도를 추정한다.
+  // 반환 함수는 조합의 인기도를 평균 = 1 기준으로 돌려준다.
+  function popularity(draws) {
+    const data = draws.filter((d) => d.no >= FIRST_1000WON && d.sales > 0 && d.fifth > 0)
+      .map((d) => ({ numbers: d.numbers, y: d.fifth / ((d.sales / 1000) * FIFTH_PROB) }));
+    if (!data.length) throw new Error('인기도를 계산할 당첨자 수 데이터가 없습니다');
+    const mean = data.reduce((s, d) => s + d.y, 0) / data.length;
+    const A = Array.from({ length: 45 }, (_, i) => Array.from({ length: 45 }, (_, j) => +(i === j)));
+    const b = Array(45).fill(0);
+    for (const d of data) {
+      for (const i of d.numbers) {
+        b[i - 1] += d.y - mean;
+        for (const j of d.numbers) A[i - 1][j - 1] += 1;
+      }
+    }
+    const w = solve(A, b);
+    return (numbers) => 1 + numbers.reduce((s, n) => s + w[n - 1], 0) / mean;
+  }
+
+  const isArithmetic = (g) => g.every((n, i) => i === 0 || n - g[i - 1] === g[1] - g[0]);
+
+  // 가중치에 비례해 서로 다른 번호 6개를 뽑는다.
+  function draw(weights, rng) {
+    const w = [...weights];
+    const picked = [];
+    while (picked.length < 6) {
+      let r = rng() * w.reduce((a, b) => a + b, 0);
+      let n = 1;
+      while (n < 45 && (w[n] === 0 || r >= w[n])) r -= w[n++];
+      if (w[n] === 0) continue; // 부동소수 오차로 이미 뽑은 번호에 닿은 경우
+      picked.push(n);
+      w[n] = 0;
+    }
+    return picked.sort((a, b) => a - b);
+  }
+
+  function recommend(draws, mode, rng = Math.random) {
+    const st = stats(draws);
+    const score = popularity(draws);
+    const weights = st.map((s, n) => (n === 0 ? 0 : weight[mode](s)));
+    const past = new Set(draws.map((d) => d.numbers.join()));
+    const pool = new Map();
+    while (pool.size < CANDIDATES) {
+      const g = draw(weights, rng);
+      if (!isArithmetic(g) && !past.has(g.join())) pool.set(g.join(), { numbers: g, popularity: score(g) });
+    }
+    const low = [...pool.values()].sort((a, b) => a.popularity - b.popularity).slice(0, Math.floor(CANDIDATES / 3));
+    return Array.from({ length: 5 }, () => {
+      const g = low.splice(Math.floor(rng() * low.length), 1)[0];
+      return { ...g, stats: g.numbers.map((n) => st[n]) };
+    });
+  }
+
+  return { parse, stats, popularity, isArithmetic, draw, recommend };
+})();
+</script>
+<script>
+const URL_ = 'https://smok95.github.io/lotto/results/all.json';
+const KEY = 'lotto-draws';
+const $ = (id) => document.getElementById(id);
+const COLORS = ['#fbc400', '#69c8f2', '#ff8080', '#b4b8bd', '#b0d840']; // 1~10, 11~20, ... 41~45
+let draws;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+async function load() {
+  let saved = false;
+  try {
+    const res = await fetch(URL_, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const raw = await res.json();
+    draws = Lotto.parse(raw);
+    try { localStorage.setItem(KEY, JSON.stringify(raw)); } catch (e) { console.warn('데이터를 저장하지 못했습니다', e); }
+  } catch (e) {
+    console.warn('새 데이터를 받지 못했습니다', e);
+    try { draws = Lotto.parse(JSON.parse(localStorage.getItem(KEY))); saved = true; } catch { /* 저장된 데이터도 없음 */ }
+  }
+  if (!draws) {
+    $('status').textContent = '당첨 번호를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.';
+    return;
+  }
+  const last = draws.at(-1);
+  $('status').textContent = `${last.no}회(${last.date})까지 반영` + (saved ? ' · 새 데이터를 받지 못해 저장된 데이터를 사용합니다.' : '');
+  $('go').disabled = false;
+}
+
+$('form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const games = Lotto.recommend(draws, new FormData(ev.target).get('mode'));
+  $('games').replaceChildren(...games.map((g) => {
+    const li = el('li', 'game');
+    const nums = el('div', 'nums');
+    g.numbers.forEach((n, i) => {
+      const s = g.stats[i];
+      const cell = el('div');
+      const ball = el('div', 'ball', n);
+      ball.style.background = COLORS[Math.floor((n - 1) / 10)];
+      cell.append(ball, el('div', '', `${s.count}번 출현`), el('div', '', s.gap === 0 ? '지난 회차' : `${s.gap}회 전`));
+      nums.append(cell);
+    });
+    li.append(nums, el('p', 'pop', `조합 인기도: 평균의 ${Math.round(g.popularity * 100)}%`));
+    return li;
+  }));
+  $('note').hidden = false;
+});
+
+load();
+</script>
+</body>
+</html>
