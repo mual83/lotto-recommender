@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="로또 추천">
 <title>로또 번호 추천기</title>
 <style>
   :root { color-scheme: light dark; --bg: light-dark(#f6f5f1, #16181c); --card: light-dark(#fff, #20242a);
@@ -29,8 +31,15 @@
   .nums { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; text-align: center; font-size: 12px; line-height: 1.4; color: var(--sub); }
   .ball { width: 44px; height: 44px; margin: 0 auto 6px; border-radius: 50%; display: grid; place-items: center;
     color: #1d2126; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .pop { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 14px; }
+  .pop { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; }
   .note { margin-top: 28px; }
+  .miss { background: transparent; border: 1px solid var(--line); color: var(--sub); font-weight: 400; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .small { width: auto; min-height: 44px; padding: 0 14px; font-size: 14px; flex: none; }
+  .quiet { background: transparent; color: var(--sub); border: 1px solid var(--line); }
+  .win { color: var(--accent); font-weight: 700; }
+  h2 { font-size: 20px; margin: 48px 0 4px; }
+  #picks { margin-top: 16px; }
 </style>
 </head>
 <body>
@@ -50,6 +59,12 @@
 
   <ol id="games" aria-live="polite"></ol>
   <p id="note" class="sub note" hidden>번호 아래에는 최근 50회 출현 횟수와 마지막으로 나온 뒤 지난 회차 수가 표시됩니다. 조합 인기도는 역대 5등 당첨자 수로 추정한 값이며, 낮을수록 당첨금을 나눌 사람이 적을 가능성이 있습니다.</p>
+
+  <section aria-labelledby="mine">
+    <h2 id="mine">내 번호</h2>
+    <p id="summary" class="sub" role="status"></p>
+    <ol id="picks"></ol>
+  </section>
 </main>
 <script id="lotto">
 // 로또 6/45 추천 계산. test.js가 이 블록만 읽어 검사한다.
@@ -69,9 +84,12 @@ const Lotto = (() => {
         numbers: [...r.numbers].sort((a, b) => a - b),
         sales: Number(r.total_sales_amount) || 0,
         fifth: Number(r.divisions?.[4]?.winners) || 0,
+        bonus: r.bonus_no,
+        prizes: [0, 1, 2, 3, 4].map((i) => Number(r.divisions?.[i]?.prize) || 0), // 1~5등 1게임당 당첨금
       };
       const ok = Number.isInteger(d.no) && d.numbers.length === 6 && new Set(d.numbers).size === 6 &&
-        d.numbers.every((n) => Number.isInteger(n) && n >= 1 && n <= 45);
+        [...d.numbers, d.bonus].every((n) => Number.isInteger(n) && n >= 1 && n <= 45) &&
+        !d.numbers.includes(d.bonus);
       if (!ok) throw new Error(`당첨 번호 데이터가 잘못되었습니다 (${r.draw_no}회)`);
       return d;
     }).sort((a, b) => a.no - b.no);
@@ -162,7 +180,23 @@ const Lotto = (() => {
     });
   }
 
-  return { parse, stats, popularity, isArithmetic, draw, recommend };
+  // 1254회 판매 마감: 2026-12-12(토) 20:00 한국 시간. 매주 한 회차씩 늘어난다.
+  const WEEK = 7 * 24 * 60 * 60 * 1000;
+  const CLOSE_1254 = Date.UTC(2026, 11, 12, 11);
+
+  // 지금 사면 적용되는 회차
+  const nextRound = (now) => 1255 + Math.floor((now - CLOSE_1254) / WEEK);
+  const drawDate = (no) => new Date(CLOSE_1254 + (no - 1254) * WEEK).toISOString().slice(0, 10);
+
+  // 당첨 판정. rank 0은 낙첨.
+  function check(numbers, d) {
+    const hits = numbers.filter((n) => d.numbers.includes(n));
+    const bonus = numbers.includes(d.bonus);
+    const rank = hits.length === 5 && bonus ? 2 : { 6: 1, 5: 3, 4: 4, 3: 5 }[hits.length] ?? 0;
+    return { hits, rank, prize: rank ? d.prizes[rank - 1] : 0 };
+  }
+
+  return { nextRound, drawDate, check, parse, stats, popularity, isArithmetic, draw, recommend };
 })();
 </script>
 <script>
@@ -170,6 +204,7 @@ const URL_ = 'https://smok95.github.io/lotto/results/all.json';
 const KEY = 'lotto-draws';
 const $ = (id) => document.getElementById(id);
 const COLORS = ['#fbc400', '#69c8f2', '#ff8080', '#b4b8bd', '#b0d840']; // 1~10, 11~20, ... 41~45
+const PICKS = 'lotto-picks';
 let draws;
 
 function el(tag, cls, text) {
@@ -200,6 +235,88 @@ async function load() {
   $('go').disabled = false;
 }
 
+function ballEl(n, hit = true) {
+  const ball = el('div', hit ? 'ball' : 'ball miss', n);
+  if (hit) ball.style.background = COLORS[Math.floor((n - 1) / 10)];
+  return ball;
+}
+
+function buttonEl(text, cls, label, onClick) {
+  const b = el('button', cls, text);
+  b.type = 'button';
+  b.setAttribute('aria-label', label);
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+// 저장한 번호: [{ no: 회차, numbers: [6개] }], 저장한 순서대로
+const readPicks = () => JSON.parse(localStorage.getItem(PICKS) ?? '[]');
+const samePick = (a, b) => a.no === b.no && a.numbers.join() === b.numbers.join();
+
+function savePick(numbers, button) {
+  const pick = { no: Lotto.nextRound(Date.now()), numbers };
+  try {
+    const picks = readPicks();
+    if (!picks.some((p) => samePick(p, pick))) localStorage.setItem(PICKS, JSON.stringify([...picks, pick]));
+  } catch (e) {
+    console.warn('번호를 저장하지 못했습니다', e);
+    alert('번호를 저장하지 못했습니다. 개인정보 보호 모드인지 확인해 주세요.');
+    return;
+  }
+  navigator.storage?.persist?.(); // 브라우저가 기록을 임의로 지우지 않도록 요청
+  button.textContent = `${pick.no}회 저장됨`;
+  button.disabled = true;
+  renderPicks();
+}
+
+function removePick(pick) {
+  if (!confirm(`${pick.no}회 ${pick.numbers.join(', ')} 번호를 삭제할까요?`)) return;
+  localStorage.setItem(PICKS, JSON.stringify(readPicks().filter((p) => !samePick(p, pick))));
+  renderPicks();
+}
+
+function renderPicks() {
+  let picks;
+  try {
+    picks = readPicks();
+  } catch (e) {
+    console.warn('저장한 번호를 읽지 못했습니다', e);
+    $('summary').textContent = '저장한 번호를 읽지 못했습니다.';
+    return;
+  }
+  const won = (n) => `${n.toLocaleString('ko-KR')}원`;
+  let total = 0;
+  const items = picks.map((p) => {
+    const d = draws?.find((x) => x.no === p.no);
+    const r = d && Lotto.check(p.numbers, d);
+    if (r) total += r.prize;
+
+    const li = el('li', 'game');
+    const nums = el('div', 'nums');
+    for (const n of p.numbers) nums.append(ballEl(n, !r || r.hits.includes(n)));
+
+    const info = el('div');
+    info.append(el('div', 'sub', `${p.no}회 · ${Lotto.drawDate(p.no)} 추첨`));
+    if (r) {
+      const hits = `${r.hits.length}개${r.rank === 2 ? ' + 보너스' : ''} 일치`;
+      const prize = r.prize ? won(r.prize) : '당첨금 정보 없음';
+      info.append(el('div', r.rank ? 'win' : '', `${hits} · ${r.rank ? `${r.rank}등 · ${prize}` : '낙첨'}`));
+      info.append(el('div', 'sub', `당첨 번호 ${d.numbers.join(', ')} + ${d.bonus}`));
+    } else {
+      info.append(el('div', '', Lotto.nextRound(Date.now()) > p.no ? '결과 대기 중' : '추첨 예정'));
+    }
+
+    const row = el('div', 'pop row');
+    row.append(info, buttonEl('삭제', 'small quiet', `${p.no}회 ${p.numbers.join(', ')} 삭제`, () => removePick(p)));
+    li.append(nums, row);
+    return li;
+  });
+  $('picks').replaceChildren(...items.reverse()); // 최근에 저장한 번호부터
+  $('summary').textContent = picks.length
+    ? `${picks.length}게임 · ${won(picks.length * 1000)} 사용 · ${won(total)} 당첨 (세전)`
+    : '추천받은 번호를 저장하면 추첨 뒤 결과를 여기서 볼 수 있습니다. 이 기기에만 저장됩니다.';
+}
+
 $('form').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const games = Lotto.recommend(draws, new FormData(ev.target).get('mode'));
@@ -209,18 +326,28 @@ $('form').addEventListener('submit', (ev) => {
     g.numbers.forEach((n, i) => {
       const s = g.stats[i];
       const cell = el('div');
-      const ball = el('div', 'ball', n);
-      ball.style.background = COLORS[Math.floor((n - 1) / 10)];
-      cell.append(ball, el('div', '', `${s.count}번 출현`), el('div', '', s.gap === 0 ? '지난 회차' : `${s.gap}회 전`));
+      cell.append(ballEl(n), el('div', '', `${s.count}번 출현`), el('div', '', s.gap === 0 ? '지난 회차' : `${s.gap}회 전`));
       nums.append(cell);
     });
-    li.append(nums, el('p', 'pop', `조합 인기도: 평균의 ${Math.round(g.popularity * 100)}%`));
+    const row = el('div', 'pop row');
+    row.append(
+      el('div', '', `조합 인기도: 평균의 ${Math.round(g.popularity * 100)}%`),
+      buttonEl('이 번호 저장', 'small', `${g.numbers.join(', ')} 저장`, (e) => savePick(g.numbers, e.currentTarget)),
+    );
+    li.append(nums, row);
     return li;
   }));
   $('note').hidden = false;
 });
 
-load();
+const refresh = () => load().then(renderPicks);
+// 홈 화면 앱은 새로고침 없이 다시 열리므로, 새 회차가 추첨됐으면 데이터를 다시 받는다.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && (!draws || draws.at(-1).no < Lotto.nextRound(Date.now()) - 1)) refresh();
+});
+
+renderPicks();
+refresh();
 </script>
 </body>
 </html>
